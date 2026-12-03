@@ -1,36 +1,13 @@
-"""Load every table in the data room, plus the extracted records, into a SQL database.
+"""Legacy snapshot helpers.
 
-Pipeline:  parse.py -> classify.py -> records.py -> database.py      (tools.py queries it)
-
-Database:
-  - Postgres, when DATABASE_URL is set, e.g.
-        export DATABASE_URL="postgresql://user:password@localhost:5432/diligence"
-    Everything goes into the schema DATABASE_SCHEMA (default "meridian"), which is
-    dropped and rebuilt in one transaction on each run.
-  - otherwise a local SQLite file, meridian.db (no setup needed).
-
-Document tables come from parse.py's output (parsed/pages.jsonl), so every format works:
-  - each spreadsheet sheet and each CSV becomes one SQL table (pages merged back together)
-  - PDF / Word tables become SQL tables; a table that continues over several pages with
-    the same header is merged into one
-  - every row keeps _source_page, so query results can cite their page
-  - columns whose values are all numbers are stored as numbers (IDs with leading zeros,
-    like SAP document numbers, stay text)
-
-Extracted records (parsed/records.jsonl, from records.py) go into one table per branch
-and record type: finance__invoice, finance__bank_transaction, tax__tax_matter,
-legal__contract_terms, operations__payroll_line, ...
-
-_catalog lists every table: kind, domain(s), source document, sheet, title, original
-column names, row count, pages and GitHub link. Start there.
-
-Run:  python database.py
+Tier A persistence now uses the existing PostgreSQL schemas through tier_a_tools.py.
+The old snapshot builder is intentionally disabled: its PostgreSQL mode dropped and
+recreated a schema, and its SQLite fallback is not part of the Tier A workflow.
 """
 
 import json
 import os
 import re
-import sqlite3
 from pathlib import Path
 
 import pandas as pd
@@ -40,8 +17,6 @@ HERE = Path(__file__).resolve().parent
 PAGES_FILE = HERE / "parsed" / "pages.jsonl"
 RECORDS_FILE = HERE / "parsed" / "records.jsonl"
 CLASSIFICATIONS_FILE = HERE / "parsed" / "classifications.jsonl"
-DB_FILE = HERE / "meridian.db"
-
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 PG_SCHEMA = os.environ.get("DATABASE_SCHEMA", "meridian")
 MAX_NAME = 55                 # Postgres cuts identifiers at 63 characters; stay under it
@@ -58,28 +33,18 @@ def is_postgres():
 
 
 def backend_name():
-    return f"Postgres (schema {PG_SCHEMA})" if is_postgres() else f"SQLite ({DB_FILE.name})"
+    return f"Postgres (schema {PG_SCHEMA})"
 
 
-def get_engine(read_only=False, sqlite_path=None):
-    """SQLAlchemy engine for the configured database.
-
-    read_only=True: Postgres sessions are read-only transactions; SQLite opens the file
-    read-only. Used by tools.py so the agent can never change data.
-    """
-    if is_postgres():
-        url = re.sub(r"^postgres(ql)?(\+\w+)?://", "postgresql+psycopg://", DATABASE_URL)
-        options = f"-c search_path={PG_SCHEMA}"
-        if read_only:
-            options += " -c default_transaction_read_only=on -c statement_timeout=30000"
-        return create_engine(url, connect_args={"options": options})
-    path = Path(sqlite_path or DB_FILE)
+def get_engine(read_only=False):
+    """Legacy PostgreSQL engine; Tier A uses postgres_connection.py directly."""
+    if not is_postgres():
+        raise RuntimeError("DATABASE_URL is required; SQLite support has been removed.")
+    url = re.sub(r"^postgres(ql)?(\+\w+)?://", "postgresql+psycopg://", DATABASE_URL)
+    options = f"-c search_path={PG_SCHEMA}"
     if read_only:
-        if not path.exists():
-            raise FileNotFoundError(f"{path.name} not found - run database.py first.")
-        return create_engine("sqlite://", creator=lambda: sqlite3.connect(
-            f"file:{path}?mode=ro", uri=True, check_same_thread=False))
-    return create_engine("sqlite://", creator=lambda: sqlite3.connect(path))
+        options += " -c default_transaction_read_only=on -c statement_timeout=30000"
+    return create_engine(url, connect_args={"options": options})
 
 
 def slug(text, fallback="col"):
@@ -204,12 +169,11 @@ def records_frames():
 
 def write_tables(con, tables, schema=None):
     """Write {name: DataFrame}; big inserts are batched for Postgres."""
+    if not schema:
+        raise RuntimeError("A PostgreSQL schema is required; SQLite support has been removed.")
     for name, df in tables.items():
-        if schema:                                  # Postgres: multi-row INSERTs
-            rows = max(1, 30_000 // max(len(df.columns), 1))
-            df.to_sql(name, con, schema=schema, index=False, method="multi", chunksize=rows)
-        else:
-            df.to_sql(name, con, index=False)
+        rows = max(1, 30_000 // max(len(df.columns), 1))
+        df.to_sql(name, con, schema=schema, index=False, method="multi", chunksize=rows)
 
 
 def build_tables():
@@ -247,36 +211,10 @@ def build_tables():
 
 
 def main():
-    tables, catalog = build_tables()
-
-    if is_postgres():
-        engine = get_engine()
-        with engine.begin() as con:                 # one transaction: all or nothing
-            con.execute(text(f'DROP SCHEMA IF EXISTS "{PG_SCHEMA}" CASCADE'))
-            con.execute(text(f'CREATE SCHEMA "{PG_SCHEMA}"'))
-            write_tables(con, tables, schema=PG_SCHEMA)
-        engine.dispose()
-    else:
-        tmp = DB_FILE.with_suffix(".db.tmp")        # build aside, then swap in
-        tmp.unlink(missing_ok=True)
-        engine = get_engine(sqlite_path=tmp)
-        with engine.begin() as con:
-            write_tables(con, tables)
-        engine.dispose()
-        tmp.replace(DB_FILE)
-
-    doc_tables = [c for c in catalog if c["kind"] == "document_table"]
-    rec_tables = [c for c in catalog if c["kind"] == "extracted_records"]
-    print(f"{backend_name()}:")
-    print(f"  {len(doc_tables)} document tables from {len({c['doc_id'] for c in doc_tables})} "
-          f"documents ({sum(c['n_rows'] for c in doc_tables):,} rows)")
-    if rec_tables:
-        print(f"  {len(rec_tables)} record tables ({sum(c['n_rows'] for c in rec_tables):,} records):")
-        for c in rec_tables:
-            print(f"    {c['table_name']:<40} {c['n_rows']:>7,}")
-    else:
-        print("  no parsed/records.jsonl yet - run records.py to add the branch tables")
-    print("  start with: SELECT * FROM _catalog")
+    raise SystemExit(
+        "The legacy database snapshot builder is disabled. Run records.py to use "
+        "the existing PostgreSQL database without rebuilding its schemas."
+    )
 
 
 if __name__ == "__main__":

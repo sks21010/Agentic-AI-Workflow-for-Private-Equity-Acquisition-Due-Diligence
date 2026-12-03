@@ -39,7 +39,7 @@ PAGES_FILE = HERE / "parsed" / "pages.jsonl"
 OUTPUT_FILE = HERE / "parsed" / "classifications.jsonl"
 
 MODEL = llm.describe()
-SCHEMA_VERSION = 2            # bump when record types change, so old results are redone
+SCHEMA_VERSION = 3            # bump when routing fields or record types change
 MAX_PROMPT_CHARS = 30_000     # longer documents are sent as an excerpt
 WORKERS = llm.WORKERS         # requests in flight at once (2 on the Gemini free tier)
 
@@ -69,6 +69,13 @@ class RecordType(str, Enum):
     tax_matter = "tax_matter"
 
 
+class Specialist(str, Enum):
+    finance = "finance"
+    legal = "legal"
+    tax = "tax"
+    operations = "operations"
+
+
 class DateMention(BaseModel):
     date: str = Field(description="ISO format: YYYY-MM-DD, YYYY-MM or YYYY")
     refers_to: str = Field(description="What the date is, e.g. 'board meeting', 'invoice date'")
@@ -87,6 +94,8 @@ class Individual(BaseModel):
 
 class Classification(BaseModel):
     categories: list[Category] = Field(description="Every category that applies; at least one")
+    specialists: list[Specialist] = Field(
+        description="Tier A child specialists to invoke: finance, legal, tax, operations")
     category_reasons: str = Field(description="One or two sentences on why these categories apply")
     document_type: str = Field(description="Short lowercase label, e.g. 'board minutes'")
     record_types: list[RecordType] = Field(
@@ -110,6 +119,11 @@ board resolutions with legal effect
 people
 - reconciliations: documents that tie one set of figures to another, e.g. budget vs \
 actual, ledger vs schedule, bridges, variance analyses
+
+Tier A has four specialist helpers: finance, legal, tax, and operations. In `specialists`,
+select every helper needed to structure facts actually present in this document. A document
+may need more than one helper. Do not select a helper merely because the document mentions
+its topic in passing.
 
 Classify by what the document contains, not by the folder it sits in; the folder is \
 only a hint.
@@ -185,6 +199,9 @@ def document_prompt(doc, max_chars=None, pages=None, part=None):
         if max_chars and len(text) > max_chars:            # a single very long page
             text = text[:max_chars] + "\n[... rest of this page left out ...]"
         parts += [f"=== {p['page_label']} (page {p['page']}) ===", text]
+        if p.get("visual_observations"):
+            parts += ["[LLM-GENERATED VISUAL OBSERVATIONS; verify against the original page]",
+                      json.dumps(p["visual_observations"], ensure_ascii=False)]
         size += len(text)
         shown += 1
     parts.append("</document>")
@@ -206,6 +223,22 @@ def load_previous():
                 and r.get("schema_version") == SCHEMA_VERSION}
 
 
+def load_existing():
+    if not OUTPUT_FILE.exists():
+        return {}
+    with OUTPUT_FILE.open(encoding="utf-8") as f:
+        return {r["doc_id"]: r for r in map(json.loads, f)}
+
+
+def select_documents(docs, document_filter=None):
+    if not document_filter:
+        return docs
+    selected = [doc for doc in docs if document_filter.casefold() in doc["doc_id"].casefold()]
+    if not selected:
+        sys.exit(f"No parsed document matches {document_filter!r}.")
+    return selected
+
+
 # ---------------------------------------------------------------- classify
 def classify(client, doc):
     """Structured output: the response is validated against the Classification schema."""
@@ -213,13 +246,19 @@ def classify(client, doc):
                      Classification, max_tokens=16000)
 
 
-def main(force=False):
+def main(force=False, document_filter=None):
     llm.require()
     client = None
 
     previous = {} if force else load_previous()
-    docs = load_documents()
+    existing = load_existing() if document_filter else {}
+    all_docs = load_documents()
+    docs = select_documents(all_docs, document_filter)
+    selected_ids = {doc["doc_id"] for doc in docs}
     results, failed = {}, []
+    if document_filter:
+        results.update({doc_id: result for doc_id, result in existing.items()
+                        if doc_id not in selected_ids})
     todo = []
     for doc in docs:
         old = previous.get(doc["doc_id"])
@@ -254,7 +293,7 @@ def main(force=False):
     finally:                                   # keep what was paid for, even on Ctrl-C
         OUTPUT_FILE.parent.mkdir(exist_ok=True)
         with OUTPUT_FILE.open("w", encoding="utf-8") as f:
-            for doc in docs:
+            for doc in all_docs:
                 if doc["doc_id"] in results:
                     f.write(json.dumps(results[doc["doc_id"]], ensure_ascii=False) + "\n")
 
@@ -265,4 +304,10 @@ def main(force=False):
 
 
 if __name__ == "__main__":
-    main(force="--force" in sys.argv)
+    document_filter = None
+    if "--document" in sys.argv:
+        try:
+            document_filter = sys.argv[sys.argv.index("--document") + 1]
+        except IndexError:
+            sys.exit("Usage: classify.py [--force] [--document path-or-name]")
+    main(force="--force" in sys.argv, document_filter=document_filter)

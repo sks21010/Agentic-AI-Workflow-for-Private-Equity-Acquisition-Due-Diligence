@@ -1,6 +1,6 @@
-"""LLM agent: turn each document into structured JSON records using the right schema.
+"""Run domain-specialist extraction and deterministic source verification.
 
-Pipeline:  parse.py  ->  classify.py  ->  records.py  ->  database.py
+Pipeline:  parse.py  ->  classify.py parent routing -> specialist extraction -> Tier A database agent
 
 classify.py lists the record types each document contains (invoice, payment,
 payroll_line, ...). Then, by file type:
@@ -37,7 +37,7 @@ Out:  parsed/records.jsonl   one record per line
 
 Needs an LLM key (GEMINI_API_KEY or OPENAI_API_KEY, see llm.py) - only for work not
 already in the cache.
-Run:  python records.py            (--force to re-extract everything)
+Run the complete Tier A flow with: python tier_a_parent.py
 """
 
 import calendar
@@ -59,6 +59,7 @@ import llm
 from classify import RecordType
 from database import collect_tables
 from extract import chunk_page, normalize_text
+from tier_a_specialists import run_specialist, specialist_for_record
 
 HERE = Path(__file__).resolve().parent
 CLASSIFICATIONS_FILE = HERE / "parsed" / "classifications.jsonl"
@@ -69,6 +70,7 @@ MODEL = llm.describe()
 MAX_DOC_CHARS = 60_000     # larger documents are skipped (load them with pandas instead)
 BATCH_CHARS = 12_000       # document text per request for row-type records
 WORKERS = llm.WORKERS      # requests in flight at once (2 on the Gemini free tier)
+EXTRACTION_VERSION = 2      # bump when specialist routing or extraction prompts change
 
 
 # ================================================================ field helpers
@@ -353,14 +355,19 @@ def make_batches(doc, record_type):
     return batches
 
 
-def call_model(client, doc, record_type, pages=None, part=None):
+def call_model(client, doc, record_type, pages=None, part=None, specialist=None):
     """One structured-output call: returns (list of record dicts, model name)."""
+    specialist = specialist or specialist_for_record(record_type)
     schema, _, extra = SCHEMAS[record_type]
     wrapper = create_model(f"{schema.__name__}Records",
-                           records=(list[schema], Field(description="Extracted records")))
-    parsed, model = llm.parse(SYSTEM.format(record_type=record_type.value, extra=extra),
-                              classify.document_prompt(doc, pages=pages, part=part),
-                              wrapper, max_tokens=32000)
+                           records=(list[schema], Field(description="Extracted records")))  # pyright: ignore[reportInvalidTypeForm]
+    parsed, model = run_specialist(
+        specialist,
+        SYSTEM.format(record_type=record_type.value, extra=extra),
+        classify.document_prompt(doc, pages=pages, part=part),
+        wrapper,
+        max_tokens=32000,
+    )
     return [r.model_dump(mode="json") for r in parsed.records], model
 
 
@@ -433,6 +440,9 @@ def verify(record, record_type, pages):
         page_text = doc_text
     else:
         page_text = normalize_text(pages[page_no]["text"])
+        if pages[page_no].get("visual_observations"):
+            flags.append({"field": "visual_content", "issue":
+                          "Extraction used LLM-generated visual observations; verify against the original page"})
 
     def visit(field, value):
         if value is None or field in ("source_page", "review_flags", "currency"):
@@ -476,6 +486,38 @@ def check_arithmetic(r, record_type):
         if not (close(r["actual"] - r["budget"], r["variance"]) or close(r["budget"] - r["actual"], r["variance"])):
             flags.append({"field": "variance", "issue": "variance does not equal actual - budget"})
     return flags
+
+
+def supporting_excerpt(record, page_text, limit=1200):
+    """Return a compact source-page excerpt around the strongest matching record values."""
+    lines = page_text.splitlines()
+    values = []
+
+    def collect(value):
+        if isinstance(value, str) and len(value.strip()) >= 4:
+            values.append(normalize_text(value).lower())
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            values.append(str(value).lower())
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                collect(item)
+
+    for field, value in record.items():
+        if field not in ("source_page", "review_flags"):
+            collect(value)
+    values = sorted(set(values), key=len, reverse=True)[:30]
+    normalized_lines = [normalize_text(line).lower() for line in lines]
+    scores = [sum(value in line for value in values) for line in normalized_lines]
+    best = max(range(len(lines)), key=lambda index: scores[index], default=0)
+    if scores and max(scores) > 0:
+        start, end = max(0, best - 1), min(len(lines), best + 2)
+        excerpt = "\n".join(lines[start:end]).strip()
+    else:
+        excerpt = page_text.strip()
+    return excerpt[:limit]
 
 
 # ================================================================ table mapping (spreadsheets / CSVs)
@@ -566,7 +608,7 @@ def _md(rows):
     return "\n".join("| " + " | ".join(str(c) for c in r) + " |" for r in rows)
 
 
-def map_table(client, doc, group, candidates):
+def map_table(client, doc, group, candidates, specialist="finance"):
     """One small LLM call per table: returns (TableMapping dict, model name)."""
     lines = [f"File: {doc['doc_id']}", f"Sheet / table: {group['label']}",
              f"Title rows:\n{group['title'] or '(none)'}", "",
@@ -577,7 +619,8 @@ def map_table(client, doc, group, candidates):
         schema = SCHEMAS[rt][0]
         fields = ", ".join(f"{n} ({k})" for n, k in field_kinds(schema).items())
         lines.append(f"- {rt.value}: {fields}")
-    parsed, model = llm.parse(MAPPING_SYSTEM, "\n".join(lines), TableMapping, max_tokens=8000)
+    parsed, model = run_specialist(specialist, MAPPING_SYSTEM, "\n".join(lines),
+                                   TableMapping, max_tokens=8000)
     return parsed.model_dump(mode="json"), model
 
 
@@ -592,8 +635,13 @@ def mappable_groups(doc):
 def map_document(client, doc, candidates):
     """Column mappings for every mappable table in a document."""
     out, model = [], None
+    selected = SPECIALISTS.get(doc["doc_id"], [])
+    candidate_specialists = [specialist_for_record(candidate, CATEGORIES.get(doc["doc_id"], []))
+                             for candidate in candidates]
+    specialist = next((name for name in selected if name in candidate_specialists),
+                      candidate_specialists[0] if candidate_specialists else "operations")
     for group in mappable_groups(doc):
-        mapping, model = map_table(client, doc, group, candidates)
+        mapping, model = map_table(client, doc, group, candidates, specialist)
         out.append({"label": group["label"], "mapping": mapping})
     return out, model
 
@@ -707,6 +755,11 @@ def build_output(doc, record_type, raw_records, counters, method="llm", categori
         else:
             flags = list(raw["review_flags"])
             flags += [{**f, "raised_by": "check"} for f in check_arithmetic(raw, record_type)]
+        source_page = pages.get(raw.get("source_page"), {})
+        page_text = source_page.get("text", "")
+        if source_page.get("visual_observations"):
+            page_text += "\n[LLM-generated visual observations; verify against original]\n"
+            page_text += json.dumps(source_page["visual_observations"], ensure_ascii=False)
         out.append({
             "record_id": f"{prefix}-{counters[prefix]:03d}",
             "domain": domain,
@@ -714,6 +767,7 @@ def build_output(doc, record_type, raw_records, counters, method="llm", categori
             "document_type": record_type.value,
             **fields,
             "source_page": raw.get("source_page"),
+            "source_excerpt": supporting_excerpt(raw, page_text),
             "source_url": doc["source_url"],
             "extraction_method": "llm" if method == "llm" else "table_mapping",
             "verification_status": "needs_review" if flags else "unverified",
@@ -734,10 +788,21 @@ def load_record_types():
                 sys.exit("classifications.jsonl predates record types - run classify.py --force.")
             types[rec["doc_id"]] = (rec["sha256"], [RecordType(t) for t in c["record_types"]])
             CATEGORIES[rec["doc_id"]] = c.get("categories", [])
+            SPECIALISTS[rec["doc_id"]] = c.get("specialists", [])
     return types
 
 
+def select_documents(docs, document_filter=None):
+    if not document_filter:
+        return docs
+    selected = [doc for doc in docs if document_filter.casefold() in doc["doc_id"].casefold()]
+    if not selected:
+        sys.exit(f"No parsed document matches {document_filter!r}.")
+    return selected
+
+
 CATEGORIES = {}        # doc_id -> categories from classify.py (filled by load_record_types)
+SPECIALISTS = {}       # doc_id -> parent-selected child specialists
 
 
 def load_cache():
@@ -747,13 +812,13 @@ def load_cache():
         return {(c["doc_id"], c["record_type"]): c for c in map(json.loads, f)}
 
 
-def extract_all_batches(client, doc, record_type):
+def extract_all_batches(client, doc, record_type, specialist):
     """Run every batch of one document for one record type; returns (records, model)."""
     batches = make_batches(doc, record_type)
     records, model = [], None
     for i, pages in enumerate(batches, start=1):
         part = f"part {i} of {len(batches)}" if len(batches) > 1 else None
-        batch_records, model = call_model(client, doc, record_type, pages, part)
+        batch_records, model = call_model(client, doc, record_type, pages, part, specialist)
         records += batch_records
     return records, model
 
@@ -774,7 +839,8 @@ def plan_work(docs, record_types):
             stale.append(doc["doc_id"])
             continue
         types = [rt for rt in types if rt in SCHEMAS]
-        row_types = [rt for rt in types if rt in TABLE_RECORD_TYPES]
+        row_types = [rt for rt in types if rt in TABLE_RECORD_TYPES or
+                 (doc["file_type"] in TABLE_FILE_TYPES and rt == RecordType.earnings_adjustment)]
         llm_types = types
         # row-type records come from column mapping when the document is a spreadsheet/CSV
         # or has long tables (bank statements, listings); the LLM handles the rest
@@ -794,21 +860,29 @@ def plan_work(docs, record_types):
 def run_item(client, doc, key, arg):
     if key == TABLE_KEY:
         return map_document(client, doc, arg)
-    return extract_all_batches(client, doc, arg)
+    inferred = specialist_for_record(arg, CATEGORIES.get(doc["doc_id"], []))
+    selected = SPECIALISTS.get(doc["doc_id"], [])
+    if selected and inferred not in selected:
+        print(f"  Parent route did not list {inferred}; record type {arg.value} routes to it.")
+    return extract_all_batches(client, doc, arg, inferred)
 
 
 def cache_ok(hit, doc, key, arg):
-    if not hit or hit["sha256"] != doc["sha256"]:
+    if (not hit or hit["sha256"] != doc["sha256"] or
+            hit.get("extraction_version") != EXTRACTION_VERSION):
         return False
     if key == TABLE_KEY:                       # candidates changed -> map again
         return hit.get("candidates") == [rt.value for rt in arg]
     return True
 
 
-def main(force=False):
-    docs = classify.load_documents()
+def main(force=False, persist=True, persist_limit_documents=None, document_filter=None):
+    all_docs = classify.load_documents()
+    docs = select_documents(all_docs, document_filter)
+    selected_ids = {doc["doc_id"] for doc in docs}
     record_types = load_record_types()
-    cache = {} if force else load_cache()
+    existing_cache = load_cache() if document_filter else {}
+    cache = {} if force else (existing_cache or load_cache())
     plan, too_large, stale = plan_work(docs, record_types)
 
     results, failed, todo = {}, [], []        # (doc_id, key) -> cache entry
@@ -840,7 +914,8 @@ def main(force=False):
                         print(f"  {label}: FAILED - {e}")
                         continue
                     entry = {"doc_id": doc["doc_id"], "record_type": key,
-                             "sha256": doc["sha256"], "model": model}
+                             "sha256": doc["sha256"], "extraction_version": EXTRACTION_VERSION,
+                             "model": model}
                     if key == TABLE_KEY:
                         entry.update(candidates=[rt.value for rt in arg], mappings=result)
                         kinds = [m["mapping"]["record_type"] or "none" for m in result]
@@ -850,13 +925,28 @@ def main(force=False):
                         print(f"  {label}: {len(result)} records")
                     results[(doc["doc_id"], key)] = entry
         finally:                                 # keep what was paid for, even on Ctrl-C
+            cache_output = {
+                key: value for key, value in existing_cache.items()
+                if document_filter and key[0] not in selected_ids
+            }
+            cache_output.update(results)
             with CACHE_FILE.open("w", encoding="utf-8") as f:
-                for doc, key, _ in plan:
-                    entry = results.get((doc["doc_id"], key))
-                    if entry:
-                        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                for entry in cache_output.values():
+                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    output, counters, notes = [], {}, []
+    preserved_records = []
+    counters = {}
+    if document_filter and OUTPUT_FILE.exists():
+        with OUTPUT_FILE.open(encoding="utf-8") as f:
+            preserved_records = [json.loads(line) for line in f
+                                 if line.strip() and json.loads(line).get("document_id") not in selected_ids]
+        for record in preserved_records:
+            try:
+                prefix, number = record["record_id"].rsplit("-", 1)
+                counters[prefix] = max(counters.get(prefix, 0), int(number))
+            except (KeyError, ValueError):
+                continue
+    output, notes = [], []
     for doc, key, arg in plan:                   # fixed order, so record IDs are stable
         entry = results.get((doc["doc_id"], key))
         if not entry:
@@ -876,7 +966,7 @@ def main(force=False):
                                    categories=CATEGORIES.get(doc["doc_id"], []))
 
     with OUTPUT_FILE.open("w", encoding="utf-8") as f:
-        for r in output:
+        for r in preserved_records + output:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
     review = sum(r["verification_status"] == "needs_review" for r in output)
@@ -896,8 +986,30 @@ def main(force=False):
         print("\nClassification missing or out of date (rerun classify.py):", *stale, sep="\n  ")
     if failed:
         print("\nFailed (rerun to retry):", *failed, sep="\n  ")
+    if persist and output:
+        from tier_a_agent import persist_records
+        persist_records(output, max_documents=persist_limit_documents)
     return output
 
 
 if __name__ == "__main__":
-    main(force="--force" in sys.argv)
+    persist_limit = None
+    document_filter = None
+    if "--document" in sys.argv:
+        try:
+            document_filter = sys.argv[sys.argv.index("--document") + 1]
+        except IndexError:
+            sys.exit("Usage: records.py [--force] [--skip-database] [--document path-or-name] "
+                     "[--persist-limit-documents N]")
+    if "--persist-limit-documents" in sys.argv:
+        try:
+            persist_limit = int(sys.argv[sys.argv.index("--persist-limit-documents") + 1])
+        except (ValueError, IndexError):
+            sys.exit("Usage: records.py [--force] [--skip-database] [--document path-or-name] "
+                     "[--persist-limit-documents N]")
+        if persist_limit < 1:
+            sys.exit("--persist-limit-documents must be greater than zero.")
+    main(force="--force" in sys.argv,
+         persist="--skip-database" not in sys.argv,
+            persist_limit_documents=persist_limit,
+            document_filter=document_filter)

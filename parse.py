@@ -1,4 +1,4 @@
-"""Open every document in the Meridian data room and extract it as readable text.
+"""Parse local documents into page records for classification and extraction.
 
 Source: the Finance Agents Benchmark (FAB), github.com/SecondState-ai/finance-agents-benchmark
         folder tasks/meridian/data-room (fictional company; data licensed CC BY 4.0).
@@ -13,11 +13,15 @@ For each document the parser keeps:
 
 Formats: .pdf .docx .xlsx .csv .pptx .eml (+ images for OCR)
 
-Pure Python, no LLM. Scanned pages (PDF pages with no text layer) and image files are
-run through Tesseract OCR locally, if it is installed (brew install tesseract).
-Without it, those pages are flagged as method="ocr_unavailable".
+Text and table extraction use local Python libraries. Scanned pages and standalone
+images use Tesseract OCR when its executable is installed. PDF pages with detected
+visual objects, embedded Word/PowerPoint images, and standalone images also use the
+configured vision-capable LLM when available. Model observations remain separate from
+source text and are marked for human verification. Without either OCR or a vision
+provider, the page is retained with an explicit review flag; visual understanding is
+best-effort, not universal.
 
-Run:  python parse.py
+Run:  python parse.py [--file data/fab/path/to/document]
 Out:  data/meridian/           the raw documents (+ SOURCE.json with the pinned commit)
       parsed/<doc>.md          one readable file per document
       parsed/pages.jsonl       one record per page, with all the metadata
@@ -25,6 +29,7 @@ Out:  data/meridian/           the raw documents (+ SOURCE.json with the pinned 
 
 import hashlib
 import html
+import io
 import json
 import os
 import re
@@ -40,9 +45,11 @@ import requests
 from docx import Document
 from docx.table import Table
 from docx.text.paragraph import Paragraph
+from docx.oxml.ns import qn
 from PIL import Image
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------- settings
 OWNER = "SecondState-ai"
@@ -58,6 +65,7 @@ SOURCE_FILE = DATA_DIR / "SOURCE.json"    # which commit the documents came from
 ROWS_PER_PAGE = 200                       # table rows per "page" for spreadsheets / CSVs
 OCR_DPI = 300                             # resolution used to render scanned PDF pages
 MIN_TEXT_CHARS = 25                       # a PDF page with less text than this is "scanned"
+VISION_MAX_EDGE = 1600                    # resize visual pages before sending to the provider
 
 DOC_TYPES = {".pdf", ".docx", ".xlsx", ".csv", ".pptx", ".eml",
              ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
@@ -153,9 +161,26 @@ def to_markdown(rows):
     return "\n".join(lines)
 
 
-def page_record(page, label, method, text, tables):
+class VisualTable(BaseModel):
+    title: str = ""
+    headers: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+
+
+class VisualExtraction(BaseModel):
+    visual_type: str
+    description: str
+    visible_text: list[str] = Field(default_factory=list)
+    tables: list[VisualTable] = Field(default_factory=list)
+    uncertainties: list[str] = Field(default_factory=list)
+
+
+def page_record(page, label, method, text, tables, visual_observations=None,
+                review_flags=None):
     return {"page": page, "page_label": label, "method": method,
-            "text": text.strip(), "tables": tables}
+            "text": text.strip(), "tables": tables,
+            "visual_observations": visual_observations,
+            "review_flags": review_flags or []}
 
 
 def table_pages(first_page, label, preamble, header, rows):
@@ -184,6 +209,51 @@ def ocr(image):
         import pytesseract
         return "ocr_tesseract", pytesseract.image_to_string(image)
     return "ocr_unavailable", ""
+
+
+VISION_SYSTEM = """You inspect a page image from a financial diligence data room.
+Report only information visibly present. For charts, identify the chart type, title,
+axis labels, legend, and exact data labels when readable. Do not estimate values from
+visual position or invent points. For diagrams, describe only visible labels and links.
+Return uncertainties whenever text or values are not legible. These observations will
+be shown separately from source text and must not be presented as verified evidence."""
+
+
+def _image_payload(image):
+    image = image.convert("RGB")
+    image.thumbnail((VISION_MAX_EDGE, VISION_MAX_EDGE))
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=85, optimize=True)
+    return buffer.getvalue()
+
+
+def _visual_observation(image, doc_id, page_number):
+    import llm
+
+    if not llm.CONFIG or not llm.CONFIG.get("model"):
+        return None, "No LLM provider configured for visual understanding."
+    try:
+        parsed, _ = llm.parse_visual(
+            VISION_SYSTEM,
+            f"Inspect page {page_number} of {doc_id}. Transcribe chart/table values only "
+            "when they are explicitly legible. Mark uncertain values rather than guessing.",
+            _image_payload(image),
+            "image/jpeg",
+            VisualExtraction,
+            max_tokens=3000,
+        )
+        return parsed.model_dump(mode="json"), None
+    except Exception as error:
+        return None, f"Visual model failed: {type(error).__name__}: {error}"[:300]
+
+
+def _visual_candidate(page):
+    """Conservative PDF visual heuristic: raster images or nontrivial vector drawings."""
+    return bool(page.images) or len(page.curves) >= 3 or len(page.rects) >= 8
+
+
+def _page_image(page, resolution=150):
+    return page.to_image(resolution=resolution).original
 
 
 # ================================================================ PDF
@@ -268,17 +338,30 @@ def _pdf_page_content(page):
 
 
 def parse_pdf(path):
-    """Text layer per page; borderless tables rebuilt from word positions; OCR for scans."""
+    """Extract PDF text/tables, with OCR and selective visual analysis for charts/scans."""
     pages = []
     with pdfplumber.open(path) as pdf:
         for n, page in enumerate(pdf.pages, start=1):
             text, tables = _pdf_page_content(page)
+            method, visual, flags = "text", None, []
             if len(text.strip()) < MIN_TEXT_CHARS and page.images:   # scanned page
-                image = page.to_image(resolution=OCR_DPI).original
+                image = _page_image(page, resolution=OCR_DPI)
                 method, text = ocr(image)
-                pages.append(page_record(n, f"Page {n}", method, text, []))
+                tables = []
+            elif _visual_candidate(page):
+                image = _page_image(page)
             else:
-                pages.append(page_record(n, f"Page {n}", "text", text, tables))
+                image = None
+
+            if image is not None and _visual_candidate(page):
+                visual, error = _visual_observation(image, path.name, n)
+                if visual:
+                    method = f"{method}+vision_llm" if method != "text" else "text+vision_llm"
+                    flags.append("Visual interpretation is model-generated; verify against the original page.")
+                else:
+                    flags.append(error or "Visual content could not be interpreted.")
+            pages.append(page_record(n, f"Page {n}", method, text, tables,
+                                     visual_observations=visual, review_flags=flags))
     return pages
 
 
@@ -292,17 +375,21 @@ def _docx_page_breaks(paragraph):
 
 
 def parse_docx(path):
-    """Walk paragraphs and tables in document order; split pages at page breaks.
+    """Walk paragraphs and tables in order; inspect embedded images page by page.
 
     Word files do not store page numbers. They come from page breaks and from the
     break positions Word saved the last time it laid out the document, so they are
     approximate; a file with no breaks is reported as a single page.
     """
     doc = Document(path)
-    pages, page, lines, tables = [], 1, [], []
+    pages, page, lines, tables, visuals, flags = [], 1, [], [], [], []
 
     def flush():
-        pages.append(page_record(page, f"Page {page}", "text", "\n\n".join(lines), list(tables)))
+        pages.append(page_record(page, f"Page {page}",
+                                 "vision_llm" if visuals else "text",
+                                 "\n\n".join(lines), list(tables),
+                                 visual_observations=list(visuals) or None,
+                                 review_flags=list(flags)))
 
     for child in doc.element.body.iterchildren():
         tag = child.tag.split("}")[-1]
@@ -311,8 +398,21 @@ def parse_docx(path):
             breaks = _docx_page_breaks(para)
             if breaks and (lines or tables):
                 flush()
-                page, lines, tables = page + breaks, [], []
+                page, lines, tables, visuals, flags = page + breaks, [], [], [], []
             text = para.text.strip()
+            for blip in para._p.xpath('.//a:blip'):
+                relationship = blip.get(qn("r:embed"))
+                try:
+                    image_bytes = doc.part.related_parts[relationship].blob
+                    with Image.open(io.BytesIO(image_bytes)) as source:
+                        observation, error = _visual_observation(source, path.name, page)
+                    if observation:
+                        visuals.append(observation)
+                        flags.append("Embedded Word image was interpreted by an LLM; verify against the original.")
+                    elif error:
+                        flags.append(error)
+                except Exception as error:
+                    flags.append(f"Embedded Word image could not be processed: {type(error).__name__}")
             if not text:
                 continue
             style = (para.style.name or "") if para.style is not None else ""
@@ -373,16 +473,46 @@ def _shapes(shapes):
 
 
 def parse_pptx(path):
-    """One page per slide: title, text boxes, tables and speaker notes."""
+    """One page per slide: text, tables, embedded chart data, and visual observations."""
     pages = []
     for n, slide in enumerate(Presentation(path).slides, start=1):
-        parts, tables = [], []
+        parts, tables, visuals, flags = [], [], [], []
         title = slide.shapes.title
         for shape in _shapes(slide.shapes):
-            if shape.has_table:
+            if shape.has_chart:
+                chart = shape.chart
+                chart_title = chart.chart_title.text_frame.text if chart.has_title else ""
+                series = list(chart.series)
+                categories = []
+                if chart.plots:
+                    categories = [category.label for category in chart.plots[0].categories]
+                row_count = max((len(item.values) for item in series), default=0)
+                if not categories:
+                    categories = [str(index + 1) for index in range(row_count)]
+                headers = ["Category"] + [item.name or f"Series {index + 1}"
+                                           for index, item in enumerate(series)]
+                rows = [[categories[index] if index < len(categories) else str(index + 1)] +
+                        [clean(item.values[index]) if index < len(item.values) else ""
+                         for item in series]
+                        for index in range(row_count)]
+                chart_table = [headers] + rows
+                tables.append(chart_table)
+                parts.append((f"{chart_title}\n\n" if chart_title else "") + to_markdown(chart_table))
+            elif shape.has_table:
                 rows = [[cell.text for cell in row.cells] for row in shape.table.rows]
                 tables.append(rows)
                 parts.append(to_markdown(rows))
+            elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                try:
+                    with Image.open(io.BytesIO(shape.image.blob)) as source:
+                        visual, error = _visual_observation(source, path.name, n)
+                    if visual:
+                        visuals.append(visual)
+                        flags.append("Slide image was interpreted by an LLM; verify against the original slide.")
+                    elif error:
+                        flags.append(error)
+                except Exception as error:
+                    flags.append(f"Embedded slide image could not be processed: {type(error).__name__}")
             elif shape.has_text_frame and shape.text_frame.text.strip():
                 text = shape.text_frame.text.strip()
                 parts.append(f"## {text}" if title is not None and shape.shape_id == title.shape_id else text)
@@ -390,7 +520,9 @@ def parse_pptx(path):
             notes = slide.notes_slide.notes_text_frame.text.strip()
             if notes:
                 parts.append(f"Speaker notes: {notes}")
-        pages.append(page_record(n, f"Slide {n}", "text", "\n\n".join(parts), tables))
+        method = "vision_llm" if visuals else "text"
+        pages.append(page_record(n, f"Slide {n}", method, "\n\n".join(parts), tables,
+                     visual_observations=visuals or None, review_flags=flags))
     return pages
 
 
@@ -412,8 +544,18 @@ def parse_eml(path):
 
 
 def parse_image(path):
-    method, text = ocr(Image.open(path))
-    return [page_record(1, "Page 1", method, text, [])]
+    with Image.open(path) as source:
+        image = source.convert("RGB")
+    method, text = ocr(image)
+    visual, error = _visual_observation(image, path.name, 1)
+    flags = []
+    if visual:
+        method = f"{method}+vision_llm" if method != "text" else "vision_llm"
+        flags.append("Visual interpretation is model-generated; verify against the original image.")
+    elif error:
+        flags.append(error)
+    return [page_record(1, "Page 1", method, text, [],
+                        visual_observations=visual, review_flags=flags)]
 
 
 PARSERS = {".pdf": parse_pdf, ".docx": parse_docx, ".xlsx": parse_xlsx, ".csv": parse_csv,
@@ -449,10 +591,47 @@ def render(doc):
     for p in doc["pages"]:
         note = "" if p["method"] == "text" else f"  _(extracted by {p['method']})_"
         out += [f"---\n\n## {p['page_label']}{note}", "", p["text"] or "_(no text)_", ""]
+        if p.get("visual_observations"):
+            out += ["### Visual observations (LLM-assisted; verify against original)",
+                    json.dumps(p["visual_observations"], ensure_ascii=False, indent=2), ""]
+        if p.get("review_flags"):
+            out += ["### Review flags", *[f"- {flag}" for flag in p["review_flags"]], ""]
     return "\n".join(out)
 
 
-def main():
+def main(local_file=None):
+    if local_file:
+        root = (HERE / "data").resolve()
+        path = (HERE / local_file).resolve()
+        if root not in path.parents or not path.is_file():
+            sys.exit("--file must point to an existing document inside the local data/ folder.")
+        if path.suffix.lower() not in DOC_TYPES:
+            sys.exit(f"Unsupported document type: {path.suffix}")
+        doc = parse_document(path, root=root)
+        doc["source_url"] = None
+        OUT_DIR.mkdir(exist_ok=True)
+        md_path = OUT_DIR / (doc["doc_id"] + ".md")
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render(doc), encoding="utf-8")
+
+        existing = []
+        pages_path = OUT_DIR / "pages.jsonl"
+        if pages_path.exists():
+            with pages_path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    page = json.loads(line)
+                    if page.get("doc_id") != doc["doc_id"]:
+                        existing.append(page)
+        meta = {k: v for k, v in doc.items() if k != "pages"}
+        rows = existing + [{**meta, **page} for page in doc["pages"]]
+        with pages_path.open("w", encoding="utf-8") as stream:
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(f"Parsed one local document: {doc['doc_id']} ({doc['n_pages']} pages)")
+        return [doc]
+
     print(f"Downloading {OWNER}/{REPO}/{REMOTE_FOLDER} ({REF}) -> {DATA_DIR}")
     commit = download_data_room()
     print(f"OCR backend for scanned pages: {ocr_backend()}")
@@ -489,4 +668,11 @@ def main():
 
 
 if __name__ == "__main__":
-    documents = main()
+    if "--file" in sys.argv:
+        try:
+            local_file = sys.argv[sys.argv.index("--file") + 1]
+        except IndexError:
+            sys.exit("Usage: parse.py [--file data/fab/path/to/document]")
+        documents = main(local_file=local_file)
+    else:
+        documents = main()
